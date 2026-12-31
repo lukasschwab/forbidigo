@@ -3,7 +3,6 @@ package forbidigo
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"regexp"
 	"regexp/syntax"
 	"strings"
@@ -11,46 +10,47 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// pattern matches code that is not supposed to be used.
-type pattern struct {
-	re, pkgRe *regexp.Regexp
-
-	// Pattern is the regular expression string that is used for matching.
-	// It gets matched against the literal source code text or the expanded
-	// text, depending on the mode in which the analyzer runs.
-	Pattern string `yaml:"p"`
-
-	// Package is a regular expression for the full package path of
-	// an imported item. Ignored unless the analyzer is configured to
-	// determine that information.
-	Package string `yaml:"pkg,omitempty"`
-
-	// Msg gets printed in addition to the normal message if a match is
-	// found.
-	Msg string `yaml:"msg,omitempty"`
+// Pattern describes a forbidden use of an identifier.
+type Pattern struct {
+	// Pattern matches the literal or type-expanded source text. It must not be nil.
+	Pattern *regexp.Regexp
+	// Package restricts matches to a full import path. Nil matches any package.
+	Package *regexp.Regexp
+	// Msg optionally explains why the use is forbidden.
+	Msg string
 }
 
-// A yamlPattern pattern in a YAML string may be represented either by a string
-// (the traditional regular expression syntax) or a struct (for more complex
-// patterns).
-type yamlPattern pattern
-
-func (p *yamlPattern) UnmarshalYAML(value *yaml.Node) error {
-	// Try struct first. It's unlikely that a regular expression string
-	// is valid YAML for a struct.
-	var ptrn pattern
-	if err := unmarshalStrict(&ptrn, value); err != nil && err != io.EOF {
-		errStr := err.Error()
-		// Didn't work, try plain string.
-		var ptrn string
-		if err := unmarshalStrict(&ptrn, value); err != nil && err != io.EOF {
-			return fmt.Errorf("pattern is neither a regular expression string (%s) nor a Pattern struct (%s)", err.Error(), errStr)
-		}
-		p.Pattern = ptrn
-	} else {
-		*p = yamlPattern(ptrn)
+// UnmarshalYAML compiles a regular expression string or a mapping with keys
+// p, pkg and msg. An embedded comment in the expression takes precedence over msg.
+func (p *Pattern) UnmarshalYAML(value *yaml.Node) error {
+	type yamlPattern struct {
+		Pattern string `yaml:"p"`
+		Package string `yaml:"pkg"`
+		Msg     string `yaml:"msg"`
 	}
-	return ((*pattern)(p)).validate()
+	var raw yamlPattern
+	if value.Kind == yaml.ScalarNode {
+		if err := value.Decode(&raw.Pattern); err != nil {
+			return err
+		}
+	} else if err := unmarshalStrict(&raw, value); err != nil {
+		return err
+	}
+	compiled, err := compilePattern(raw.Pattern, raw.Package, raw.Msg)
+	if err != nil {
+		return err
+	}
+	*p = compiled
+	return nil
+}
+
+func (p *Pattern) matches(matchTexts []string) bool {
+	for _, text := range matchTexts {
+		if p.Pattern.MatchString(text) {
+			return true
+		}
+	}
+	return false
 }
 
 // unmarshalStrict implements missing yaml.UnmarshalStrict in gopkg.in/yaml.v3.
@@ -67,64 +67,48 @@ func unmarshalStrict(to any, node *yaml.Node) error {
 	return decoder.Decode(to)
 }
 
-var _ yaml.Unmarshaler = &yamlPattern{}
+var _ yaml.Unmarshaler = &Pattern{}
 
 // parse accepts a regular expression or, if the string starts with { or contains a line break, a
 // JSON or YAML representation of a Pattern.
-func parse(ptrn string) (*pattern, error) {
-	pattern := &pattern{}
-
-	if strings.HasPrefix(strings.TrimSpace(ptrn), "{") ||
-		strings.Contains(ptrn, "\n") {
-		// Embedded JSON or YAML. We can decode both with the YAML decoder.
-		decoder := yaml.NewDecoder(strings.NewReader(ptrn))
-		decoder.KnownFields(true)
-		if err := decoder.Decode(pattern); err != nil && err != io.EOF {
-			return nil, fmt.Errorf("parsing as JSON or YAML failed: %v", err)
-		}
-	} else {
-		pattern.Pattern = ptrn
+func parse(ptrn string) (Pattern, error) {
+	if !strings.HasPrefix(strings.TrimSpace(ptrn), "{") && !strings.Contains(ptrn, "\n") {
+		return compilePattern(ptrn, "", "")
 	}
 
-	if err := pattern.validate(); err != nil {
-		return nil, err
+	var p Pattern
+	if err := yaml.Unmarshal([]byte(ptrn), &p); err != nil {
+		return Pattern{}, fmt.Errorf("parsing as JSON or YAML failed: %w", err)
 	}
-	return pattern, nil
+	// Empty and null documents bypass UnmarshalYAML.
+	if p.Pattern == nil {
+		return compilePattern("", "", "")
+	}
+	return p, nil
 }
 
-func (p *pattern) validate() error {
-	ptrnRe, err := regexp.Compile(p.Pattern)
+func compilePattern(pattern, pkg, msg string) (Pattern, error) {
+	ptrnRe, err := regexp.Compile(pattern)
 	if err != nil {
-		return fmt.Errorf("unable to compile source code pattern `%s`: %s", p.Pattern, err)
+		return Pattern{}, fmt.Errorf("unable to compile source code pattern `%s`: %s", pattern, err)
 	}
-	re, err := syntax.Parse(p.Pattern, syntax.Perl)
+	re, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		return fmt.Errorf("unable to parse source code pattern `%s`: %s", p.Pattern, err)
+		return Pattern{}, fmt.Errorf("unable to parse source code pattern `%s`: %s", pattern, err)
 	}
-	msg := extractComment(re)
-	if msg != "" {
-		p.Msg = msg
+	if comment := extractComment(re); comment != "" {
+		msg = comment
 	}
-	p.re = ptrnRe
 
-	if p.Package != "" {
-		pkgRe, err := regexp.Compile(p.Package)
+	p := Pattern{Pattern: ptrnRe, Msg: msg}
+	if pkg != "" {
+		p.Package, err = regexp.Compile(pkg)
 		if err != nil {
-			return fmt.Errorf("unable to compile package pattern `%s`: %s", p.Package, err)
-		}
-		p.pkgRe = pkgRe
-	}
-
-	return nil
-}
-
-func (p *pattern) matches(matchTexts []string) bool {
-	for _, text := range matchTexts {
-		if p.re.MatchString(text) {
-			return true
+			return Pattern{}, fmt.Errorf("unable to compile package pattern `%s`: %s", pkg, err)
 		}
 	}
-	return false
+
+	return p, nil
 }
 
 // Traverse the leaf submatches in the regex tree and extract a comment, if any

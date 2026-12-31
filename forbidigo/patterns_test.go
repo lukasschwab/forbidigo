@@ -1,7 +1,6 @@
 package forbidigo
 
 import (
-	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -77,9 +76,11 @@ p: ^fmt\.Println$
 			if expectedPattern == "" {
 				expectedPattern = tc.ptrn
 			}
-			assert.Equal(t, expectedPattern, ptrn.re.String(), "pattern")
-			if assert.Equal(t, tc.expectedPackage, ptrn.Package, "package") && tc.expectedPackage != "" {
-				assert.Equal(t, tc.expectedPackage, ptrn.pkgRe.String(), "package RE")
+			assert.Equal(t, expectedPattern, ptrn.Pattern.String(), "pattern")
+			if tc.expectedPackage == "" {
+				assert.Nil(t, ptrn.Package)
+			} else {
+				assert.Equal(t, tc.expectedPackage, ptrn.Package.String(), "package RE")
 			}
 			assert.Equal(t, tc.expectedComment, ptrn.Msg, "comment")
 		})
@@ -131,16 +132,13 @@ func TestUnmarshalYAML(t *testing.T) {
 		{
 			name: "invalid struct",
 			yaml: `Foo: bar`,
-			expectedErr: `pattern is neither a regular expression string (yaml: unmarshal errors:
-  line 1: cannot unmarshal !!map into string) nor a Pattern struct (yaml: unmarshal errors:
-  line 1: field Foo not found in type forbidigo.pattern)`,
+			expectedErr: `yaml: unmarshal errors:
+  line 1: field Foo not found in type forbidigo.yamlPattern`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var p yamlPattern
-			decoder := yaml.NewDecoder(bytes.NewReader([]byte(tc.yaml)))
-			decoder.KnownFields(true)
-			err := decoder.Decode(&p)
+			var p Pattern
+			err := yaml.Unmarshal([]byte(tc.yaml), &p)
 			if tc.expectedErr == "" {
 				require.NoError(t, err)
 			} else {
@@ -152,8 +150,29 @@ func TestUnmarshalYAML(t *testing.T) {
 			if expectedPattern == "" {
 				expectedPattern = tc.yaml
 			}
-			assert.Equal(t, expectedPattern, p.re.String(), "pattern")
+			assert.Equal(t, expectedPattern, p.Pattern.String(), "pattern")
 			assert.Equal(t, tc.expectedComment, p.Msg, "comment")
 		})
 	}
+}
+
+func TestUnmarshalPatterns(t *testing.T) {
+	var patterns []Pattern
+	err := yaml.Unmarshal([]byte(`
+- ^print$
+- p: ^fmt\.Println(# use logging)?$
+  pkg: ^fmt$
+  msg: overridden
+`), &patterns)
+	require.NoError(t, err)
+	require.Len(t, patterns, 2)
+	assert.True(t, patterns[0].Pattern.MatchString("print"))
+	assert.Nil(t, patterns[0].Package)
+	assert.True(t, patterns[1].Pattern.MatchString("fmt.Println"))
+	assert.True(t, patterns[1].Package.MatchString("fmt"))
+	assert.Equal(t, "use logging", patterns[1].Msg)
+
+	err = yaml.Unmarshal([]byte(`{p: print, pkg: '['}`), &patterns[0])
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to compile package pattern")
 }
